@@ -8,10 +8,10 @@
         {
             "name": "PlatformIO",
             "includePath": [
-                "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ6/embarcados/include",
-                "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ6/embarcados/src",
+                "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ8/embarcados6/include",
+                "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ8/embarcados6/src",
                 "/home/helenafh/.platformio/packages/framework-zephyr@2.20701.220422/include",
-                "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ6/embarcados/.pio/build/frdm_kl25z/zephyr/include/generated",
+                "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ8/embarcados6/.pio/build/frdm_kl25z/zephyr/include/generated",
                 "/home/helenafh/.platformio/packages/framework-zephyr@2.20701.220422/soc/arm/nxp_kinetis/kl2x",
                 "/home/helenafh/.platformio/packages/framework-zephyr@2.20701.220422/_pio/modules/hal/cmsis/CMSIS/Core/Include",
                 "/home/helenafh/.platformio/packages/framework-zephyr@2.20701.220422/_pio/modules/hal/nxp/mcux/devices/MKL25Z4",
@@ -21,10 +21,10 @@
             "browse": {
                 "limitSymbolsToIncludedHeaders": true,
                 "path": [
-                    "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ6/embarcados/include",
-                    "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ6/embarcados/src",
+                    "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ8/embarcados6/include",
+                    "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ8/embarcados6/src",
                     "/home/helenafh/.platformio/packages/framework-zephyr@2.20701.220422/include",
-                    "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ6/embarcados/.pio/build/frdm_kl25z/zephyr/include/generated",
+                    "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ8/embarcados6/.pio/build/frdm_kl25z/zephyr/include/generated",
                     "/home/helenafh/.platformio/packages/framework-zephyr@2.20701.220422/soc/arm/nxp_kinetis/kl2x",
                     "/home/helenafh/.platformio/packages/framework-zephyr@2.20701.220422/_pio/modules/hal/cmsis/CMSIS/Core/Include",
                     "/home/helenafh/.platformio/packages/framework-zephyr@2.20701.220422/_pio/modules/hal/nxp/mcux/devices/MKL25Z4",
@@ -46,7 +46,7 @@
             ],
             "cStandard": "c99",
             "forcedInclude": [
-                "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ6/embarcados/.pio/build/frdm_kl25z/zephyr/include/generated/autoconf.h",
+                "/home/helenafh/Documentos/Poli/9sem/embarcados/ativ8/embarcados6/.pio/build/frdm_kl25z/zephyr/include/generated/autoconf.h",
                 "/home/helenafh/.platformio/packages/framework-zephyr@2.20701.220422/include/toolchain/zephyr_stdint.h",
                 ""
             ],

@@ -1,227 +1,276 @@
-#include <errno.h>
-#include <zephyr.h>             // Funções básicas do Zephyr (ex: k_msleep)
-#include <device.h>             // API  para obter e usar dispositivos
-#include <kernel.h>
-#include <drivers/adc.h>
-#include <drivers/gpio.h>
+#include <device.h>
 #include <drivers/sensor.h>
+#include <kernel.h>
+#include <logging/log.h>
+#include <sys/printk.h>
+#include <zephyr.h>
 
-//ADC
-#define ADC_RESOLUTION       12
-#define ADC_GAIN             ADC_GAIN_1
-#define ADC_REFERENCE        ADC_REF_INTERNAL
-#define ADC_ACQUISITION_TIME ADC_ACQ_TIME_DEFAULT
-#define ADC_CHANNEL_ID       0  //Canal do ADC, veja a pinagem
-#define ADC_VREF_MV          3300
+LOG_MODULE_REGISTER(rt_acq, LOG_LEVEL_INF);
 
-#define ADC_THREAD_STACK_SIZE 1024
-
-#define ACCEL_DEVICE_LABEL        "MMA8451Q"
-#define ACCEL_THREAD_STACK_SIZE   1024
+#define ACCEL_NODE DT_INST(0, nxp_fxos8700)
+#define ACCEL_DEVICE_LABEL DT_LABEL(ACCEL_NODE)
 
 /*
- * Experimentos de prioridade:
- * 0: ADC e acelerômetro com a mesma prioridade
- * 1: ADC com maior prioridade
- * 2: acelerômetro com maior prioridade
+ * Ajuste estes defines para os ensaios:
+ * - SAMPLE_PERIOD_US controla a tentativa de taxa de aquisicao.
+ * - ENABLE_FIR compara o sistema sem/com filtro.
+ * - USE_ZEPHYR_LOG troca printk por LOG_INF para observar perdas/atrasos.
  */
-#define PRIORITY_EXPERIMENT 2
-
-#if PRIORITY_EXPERIMENT == 0
-#define ADC_THREAD_PRIORITY   5
-#define ACCEL_THREAD_PRIORITY 5
-#elif PRIORITY_EXPERIMENT == 1
-#define ADC_THREAD_PRIORITY   4
-#define ACCEL_THREAD_PRIORITY 5
-#elif PRIORITY_EXPERIMENT == 2
-#define ADC_THREAD_PRIORITY   5
-#define ACCEL_THREAD_PRIORITY 4
-#else
-#error "PRIORITY_EXPERIMENT deve ser 0, 1 ou 2"
+#ifndef SAMPLE_PERIOD_US
+#define SAMPLE_PERIOD_US 10000U
 #endif
 
-#define BUTTON_NODE DT_ALIAS(sw0)
-#define BUTTON_DEBOUNCE_MS 200
+#ifndef ENABLE_FIR
+#define ENABLE_FIR 0
+#endif
 
-static int16_t sample_buffer;
-static const struct device *adc_dev;
-static const struct device *accel_dev;
-static volatile bool complete_mode;
-static int64_t last_button_time;
-static struct gpio_callback button_cb_data;
-static const struct gpio_dt_spec button = GPIO_DT_SPEC_GET(BUTTON_NODE, gpios);
+#ifndef USE_ZEPHYR_LOG
+#define USE_ZEPHYR_LOG 0
+#endif
 
-static struct adc_sequence adc_sequence = {
-    .channels    = BIT(ADC_CHANNEL_ID),
-    .buffer      = &sample_buffer,
-    .buffer_size = sizeof(sample_buffer),
-    .resolution  = ADC_RESOLUTION,
+#ifndef ACCEL_ODR_HZ
+#define ACCEL_ODR_HZ 100U
+#endif
+
+#define ACQ_THREAD_STACK_SIZE 2048
+#define COMMS_THREAD_STACK_SIZE 2048
+#define ACQ_THREAD_PRIORITY 4
+#define COMMS_THREAD_PRIORITY 5
+
+#define SAMPLE_QUEUE_LEN 64
+#define FIR_TAPS 8
+#define STATS_INTERVAL_MS 2000U
+
+struct accel_sample {
+	uint32_t seq;
+	uint64_t timestamp_us;
+	int32_t x_milli_ms2;
+	int32_t y_milli_ms2;
+	int32_t z_milli_ms2;
+	uint8_t filtered;
 };
 
-K_SEM_DEFINE(adc_ready_sem, 0, 1);
+K_MSGQ_DEFINE(sample_queue, sizeof(struct accel_sample), SAMPLE_QUEUE_LEN, 4);
 K_SEM_DEFINE(accel_ready_sem, 0, 1);
+K_SEM_DEFINE(comms_ready_sem, 0, 1);
 
-static void adc_thread(void *arg1, void *arg2, void *arg3)
+static const struct device *accel_dev;
+static uint32_t samples_acquired;
+static uint32_t samples_sent;
+static uint32_t samples_dropped;
+static uint64_t first_sample_us;
+static uint64_t last_sample_us;
+
+static uint64_t uptime_us(void)
 {
-    ARG_UNUSED(arg1);
-    ARG_UNUSED(arg2);
-    ARG_UNUSED(arg3);
+	static uint32_t last_cycles;
+	static uint64_t high_cycles;
+	uint32_t cycles = k_cycle_get_32();
 
-    k_sem_take(&adc_ready_sem, K_FOREVER);
+	if (cycles < last_cycles) {
+		high_cycles += 1ULL << 32;
+	}
 
-    while (1) {
-        int err = adc_read(adc_dev, &adc_sequence);
-
-        if (err != 0) {
-            printk("Falha na leitura do ADC: %d\n", err);
-        } else {
-            int32_t mv = sample_buffer;
-
-            adc_raw_to_millivolts(ADC_VREF_MV, ADC_GAIN, ADC_RESOLUTION, &mv);
-            printk("ADC: %d (raw), %d mV\n", sample_buffer, mv);
-        }
-
-        k_sleep(K_MSEC(500));
-    }
+	last_cycles = cycles;
+	return k_cyc_to_us_floor64(high_cycles | cycles);
 }
 
-K_THREAD_DEFINE(adc_thread_id, ADC_THREAD_STACK_SIZE, adc_thread,
-                NULL, NULL, NULL, ADC_THREAD_PRIORITY, 0, 0);
-
-static void accel_thread(void *arg1, void *arg2, void *arg3)
+static int32_t sensor_value_to_milli_ms2(const struct sensor_value *value)
 {
-    ARG_UNUSED(arg1);
-    ARG_UNUSED(arg2);
-    ARG_UNUSED(arg3);
-
-    k_sem_take(&accel_ready_sem, K_FOREVER);
-
-    while (1) {
-        if (!complete_mode) {
-            k_sleep(K_MSEC(1000));
-            continue;
-        }
-
-        struct sensor_value accel[3];
-        int err = sensor_sample_fetch(accel_dev);
-
-        if (err != 0) {
-            printk("Falha na leitura do acelerômetro: %d\n", err);
-        } else {
-            err = sensor_channel_get(accel_dev, SENSOR_CHAN_ACCEL_XYZ, accel);
-            if (err != 0) {
-                printk("Falha ao obter eixos do acelerômetro: %d\n", err);
-            } else {
-                printk("ACCEL: X=%d.%06d, Y=%d.%06d, Z=%d.%06d m/s^2\n",
-                       accel[0].val1, accel[0].val2,
-                       accel[1].val1, accel[1].val2,
-                       accel[2].val1, accel[2].val2);
-            }
-        }
-
-        k_sleep(K_MSEC(1000));
-    }
+	return (value->val1 * 1000) + (value->val2 / 1000);
 }
 
-K_THREAD_DEFINE(accel_thread_id, ACCEL_THREAD_STACK_SIZE, accel_thread,
-                NULL, NULL, NULL, ACCEL_THREAD_PRIORITY, 0, 0);
-
-static void button_pressed(const struct device *dev,
-                           struct gpio_callback *cb,
-                           uint32_t pins)
+static void apply_fir(struct accel_sample *sample)
 {
-    int64_t now = k_uptime_get();
+#if ENABLE_FIR
+	static int32_t x_hist[FIR_TAPS];
+	static int32_t y_hist[FIR_TAPS];
+	static int32_t z_hist[FIR_TAPS];
+	static uint8_t pos;
+	static uint8_t count;
+	int64_t x_sum = 0;
+	int64_t y_sum = 0;
+	int64_t z_sum = 0;
+	uint8_t i;
 
-    ARG_UNUSED(dev);
-    ARG_UNUSED(cb);
-    ARG_UNUSED(pins);
+	x_hist[pos] = sample->x_milli_ms2;
+	y_hist[pos] = sample->y_milli_ms2;
+	z_hist[pos] = sample->z_milli_ms2;
 
-    if (now - last_button_time < BUTTON_DEBOUNCE_MS) {
-        return;
-    }
+	pos = (pos + 1) % FIR_TAPS;
+	if (count < FIR_TAPS) {
+		count++;
+	}
 
-    last_button_time = now;
-    complete_mode = !complete_mode;
+	for (i = 0; i < count; i++) {
+		x_sum += x_hist[i];
+		y_sum += y_hist[i];
+		z_sum += z_hist[i];
+	}
 
-    printk("Modo alterado: %s\n", complete_mode ? "Completo" : "ADC");
+	sample->x_milli_ms2 = x_sum / count;
+	sample->y_milli_ms2 = y_sum / count;
+	sample->z_milli_ms2 = z_sum / count;
+	sample->filtered = 1;
+#else
+	sample->filtered = 0;
+#endif
 }
 
-static int configure_button(void)
+static void emit_data_line(const struct accel_sample *sample)
 {
-    int err;
-
-    if (!device_is_ready(button.port)) {
-        printk("Botão não está pronto\n");
-        return -ENODEV;
-    }
-
-    err = gpio_pin_configure_dt(&button, GPIO_INPUT);
-    if (err != 0) {
-        printk("Erro ao configurar botão: %d\n", err);
-        return err;
-    }
-
-    err = gpio_pin_interrupt_configure_dt(&button, GPIO_INT_EDGE_TO_ACTIVE);
-    if (err != 0) {
-        printk("Erro ao configurar interrupção do botão: %d\n", err);
-        return err;
-    }
-
-    gpio_init_callback(&button_cb_data, button_pressed, BIT(button.pin));
-    err = gpio_add_callback(button.port, &button_cb_data);
-    if (err != 0) {
-        printk("Erro ao registrar callback do botão: %d\n", err);
-        return err;
-    }
-
-    printk("Botão configurado. Modo inicial: ADC.\n");
-    return 0;
+#if USE_ZEPHYR_LOG
+	LOG_INF("DATA,%u,%llu,%d,%d,%d,%u",
+		sample->seq,
+		sample->timestamp_us,
+		sample->x_milli_ms2,
+		sample->y_milli_ms2,
+		sample->z_milli_ms2,
+		sample->filtered);
+#else
+	printk("DATA,%u,%llu,%d,%d,%d,%u\n",
+	       sample->seq,
+	       sample->timestamp_us,
+	       sample->x_milli_ms2,
+	       sample->y_milli_ms2,
+	       sample->z_milli_ms2,
+	       sample->filtered);
+#endif
 }
 
+static void emit_stats_line(void)
+{
+	uint64_t elapsed_us = last_sample_us - first_sample_us;
+	uint32_t effective_hz_x100 = 0;
+
+	if ((samples_acquired > 1U) && (elapsed_us > 0U)) {
+		effective_hz_x100 = (uint32_t)(((uint64_t)(samples_acquired - 1U) *
+						100000000ULL) / elapsed_us);
+	}
+
+#if USE_ZEPHYR_LOG
+	LOG_INF("STATS,acq=%u,sent=%u,drop=%u,rate_x100=%u",
+		samples_acquired, samples_sent, samples_dropped, effective_hz_x100);
+#else
+	printk("STATS,%u,%u,%u,%u\n",
+	       samples_acquired, samples_sent, samples_dropped, effective_hz_x100);
+#endif
+}
+
+static void acquisition_thread(void *arg1, void *arg2, void *arg3)
+{
+	uint32_t seq = 0;
+
+	ARG_UNUSED(arg1);
+	ARG_UNUSED(arg2);
+	ARG_UNUSED(arg3);
+
+	k_sem_take(&accel_ready_sem, K_FOREVER);
+
+	while (1) {
+		struct sensor_value accel[3];
+		struct accel_sample sample;
+		int err;
+
+		err = sensor_sample_fetch(accel_dev);
+		if (err == 0) {
+			err = sensor_channel_get(accel_dev, SENSOR_CHAN_ACCEL_XYZ, accel);
+		}
+
+		if (err == 0) {
+			sample.seq = seq++;
+			sample.timestamp_us = uptime_us();
+			sample.x_milli_ms2 = sensor_value_to_milli_ms2(&accel[0]);
+			sample.y_milli_ms2 = sensor_value_to_milli_ms2(&accel[1]);
+			sample.z_milli_ms2 = sensor_value_to_milli_ms2(&accel[2]);
+
+			apply_fir(&sample);
+
+			if (first_sample_us == 0U) {
+				first_sample_us = sample.timestamp_us;
+			}
+			last_sample_us = sample.timestamp_us;
+			samples_acquired++;
+
+			if (k_msgq_put(&sample_queue, &sample, K_NO_WAIT) != 0) {
+				samples_dropped++;
+			}
+		} else {
+			printk("ERR,accelerometer_read,%d\n", err);
+		}
+
+		if (SAMPLE_PERIOD_US > 0U) {
+			k_usleep(SAMPLE_PERIOD_US);
+		} else {
+			k_yield();
+		}
+	}
+}
+
+static void comms_thread(void *arg1, void *arg2, void *arg3)
+{
+	int64_t last_stats_ms = k_uptime_get();
+
+	ARG_UNUSED(arg1);
+	ARG_UNUSED(arg2);
+	ARG_UNUSED(arg3);
+
+	k_sem_take(&comms_ready_sem, K_FOREVER);
+
+	while (1) {
+		struct accel_sample sample;
+
+		if (k_msgq_get(&sample_queue, &sample, K_MSEC(100)) == 0) {
+			emit_data_line(&sample);
+			samples_sent++;
+		}
+
+		if ((k_uptime_get() - last_stats_ms) >= STATS_INTERVAL_MS) {
+			emit_stats_line();
+			last_stats_ms = k_uptime_get();
+		}
+	}
+}
+
+K_THREAD_DEFINE(acquisition_thread_id, ACQ_THREAD_STACK_SIZE, acquisition_thread,
+		NULL, NULL, NULL, ACQ_THREAD_PRIORITY, 0, 0);
+
+K_THREAD_DEFINE(comms_thread_id, COMMS_THREAD_STACK_SIZE, comms_thread,
+		NULL, NULL, NULL, COMMS_THREAD_PRIORITY, 0, 0);
 
 void main(void)
 {
-    if (configure_button() != 0) {
-        return;
-    }
+	struct sensor_value odr;
+	int err;
 
-    printk("Prioridades: ADC=%d, acelerômetro=%d\n",
-           ADC_THREAD_PRIORITY, ACCEL_THREAD_PRIORITY);
+	BUILD_ASSERT(DT_NODE_HAS_STATUS(ACCEL_NODE, okay),
+		     "No enabled FXOS8700/MMA8451Q node found in devicetree");
 
-    //ADC
-    adc_dev = DEVICE_DT_GET(DT_NODELABEL(adc0));
-    if (!device_is_ready(adc_dev)) {
-        printk("ADC não está pronto\n");
-        return;
-    }
+	printk("RT acquisition: period_us=%u, target_hz=%u, fir=%u, zephyr_log=%u\n",
+	       SAMPLE_PERIOD_US,
+	       SAMPLE_PERIOD_US == 0U ? 0U : (1000000U / SAMPLE_PERIOD_US),
+	       ENABLE_FIR,
+	       USE_ZEPHYR_LOG);
 
-    struct adc_channel_cfg channel_cfg = {
-        .gain = ADC_GAIN,
-        .reference = ADC_REFERENCE,
-        .acquisition_time = ADC_ACQUISITION_TIME,
-        .channel_id = ADC_CHANNEL_ID,
-        .differential = 0,
-    };
+	accel_dev = DEVICE_DT_GET(ACCEL_NODE);
+	printk("ACCEL,devicetree_label,%s\n", ACCEL_DEVICE_LABEL);
 
-    if (adc_channel_setup(adc_dev, &channel_cfg) != 0) {
-        printk("Erro ao configurar canal ADC\n");
-        return;
-    }
+	if (!device_is_ready(accel_dev)) {
+		printk("ERR,accelerometer_not_ready,%s\n", ACCEL_DEVICE_LABEL);
+		return;
+	}
 
-    printk("ADC configurado. Thread lendo a cada 500 ms.\n");
-    k_sem_give(&adc_ready_sem);
+	odr.val1 = ACCEL_ODR_HZ;
+	odr.val2 = 0;
+	err = sensor_attr_set(accel_dev, SENSOR_CHAN_ACCEL_XYZ,
+			      SENSOR_ATTR_SAMPLING_FREQUENCY, &odr);
+	if (err != 0) {
+		printk("WARN,odr_not_configured,%d\n", err);
+	}
 
-    accel_dev = device_get_binding(ACCEL_DEVICE_LABEL);
-    if (accel_dev == NULL) {
-        printk("Acelerômetro %s não encontrado\n", ACCEL_DEVICE_LABEL);
-        return;
-    }
+	printk("CSV: DATA,seq,timestamp_us,x_milli_ms2,y_milli_ms2,z_milli_ms2,filtered\n");
+	printk("CSV: STATS,acquired,sent,dropped,effective_hz_x100\n");
 
-    if (!device_is_ready(accel_dev)) {
-        printk("Acelerômetro %s não está pronto\n", ACCEL_DEVICE_LABEL);
-        return;
-    }
-
-    printk("Acelerômetro configurado. Thread lendo a cada 1000 ms.\n");
-    k_sem_give(&accel_ready_sem);
+	k_sem_give(&comms_ready_sem);
+	k_sem_give(&accel_ready_sem);
 }
